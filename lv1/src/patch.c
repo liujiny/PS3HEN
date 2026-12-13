@@ -2,20 +2,18 @@
 
 u64 lv1_badwdsd_peek64(u64 addr)
 {
-    asm volatile("mflr 0");
-    asm volatile("addi 1, 1, -16");
-    asm volatile("std 0, 0(1)");
+    register u64 r3 __asm__("r3") = addr;
+    register u64 r11 __asm__("r11") = 34;
 
-    asm volatile("addi 1, 1, -128");
-    asm volatile("li 11, 34");
-    asm volatile("sc 1");
-    asm volatile("addi 1, 1, 128");
+    __asm__ volatile(
+        "sc 1"
+        : "+r"(r3), "+r"(r11)
+        :
+        : "r0", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r12",
+          "lr", "ctr", "xer", "cr0", "memory"
+    );
 
-    asm volatile("ld 0, 0(1)");
-    asm volatile("addi 1, 1, 16");
-    asm volatile("mtlr 0");
-
-    asm volatile("blr");
+    return r3;
 }
 
 u32 lv1_test_peekpoke()

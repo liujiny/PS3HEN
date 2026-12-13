@@ -41,6 +41,18 @@
 #define MAX_BOOT_PLUGINS_KERNEL			5
 //#define PRX_PATH					"/dev_flash/vsh/module/webftp_server.sprx"
 
+/* 3.7.1 experimental branch C: native loader monitoring, 4.93 CEX only.
+ * Disable with -DHEN_APPLDR_EXPERIMENT=0 for a same-source control build.
+ * This is not an official release or a validated authentication fix. */
+#ifndef HEN_APPLDR_EXPERIMENT
+#define HEN_APPLDR_EXPERIMENT 1
+#endif
+#if HEN_APPLDR_EXPERIMENT && defined(FIRMWARE_4_93)
+#define HEN_VW_ENABLED 1
+#else
+#define HEN_VW_ENABLED 0
+#endif
+
 LV2_EXPORT int decrypt_func(uint64_t *, uint32_t *);
 
 typedef struct
@@ -687,12 +699,8 @@ LV2_HOOKED_FUNCTION_PRECALL_2(int, post_lv1_call_99_wrapper, (uint64_t *spu_obj,
 			event_queue_receive(result_queue, &event, 0);
 			event_queue_drain(result_queue);
 
-			#ifdef DEBUG
-				DPRINTF("SELF loading!\n");
-			#endif
-
-			suspend_intr();
-			uint64_t state = spin_lock_irqsave();
+			//suspend_intr();
+			//uint64_t state = spin_lock_irqsave();
 
 			// --- NPDRM / Retail Type Detection --- thanks to @aomsin2526
 			uint64_t self_header_addr = (uint64_t)saved_sce_hdr;
@@ -717,46 +725,29 @@ LV2_HOOKED_FUNCTION_PRECALL_2(int, post_lv1_call_99_wrapper, (uint64_t *spu_obj,
 				isRetailNonNpdrm = (!isNpdrm && !isCustomVshModules);
 			}
 
-			// Delay Selection and Debug Message
-			#ifdef DEBUG
-				const char *elf_type_str = "Homebrew / 3.xx ELF";
-			#endif
+			// Delay Selection
 			uint64_t delay_ticks = 0x3000000; // default 0.63 sec
 
 			if (isRetailNpdrm)
 			{
 				delay_ticks = 0x5B52E80; // 1.2 sec
-				#ifdef DEBUG
-					elf_type_str = "Retail NPDRM ELF";
-				#endif
 			}
 			else if (isRetailNonNpdrm)
 			{
 				delay_ticks = 0x3000000; // 0.63 sec
-				#ifdef DEBUG
-					elf_type_str = "Retail non-NPDRM ELF";
-				#endif
 			}
 			else if (isCustomVshModules)
 			{
 				delay_ticks = 0x5B52E80; // 1.2 sec
-				#ifdef DEBUG
-					elf_type_str = "Custom VSH Module";
-				#endif
 			}
-
-			#ifdef DEBUG
-				uint64_t delay_ms = delay_ticks / 79800;
-				DPRINTF("%s detected, sleeping for %llu ticks (~%llu ms)\n", elf_type_str, (unsigned long long)delay_ticks, (unsigned long long)delay_ms);
-			#endif
 
 			current_ticks = get_ticks();
 			target_ticks = current_ticks + delay_ticks;
 			while (get_ticks() < target_ticks) {}
 
 			sleep_done = 1;
-			spin_unlock_irqrestore(state);
-			resume_intr();
+			//spin_unlock_irqrestore(state);
+			//resume_intr();
 
 			event_port_send(command_port, CMD_ENABLE_PATCHES, (uint64_t)&res, 0);
 			event_queue_receive(result_queue, &event, 0);
@@ -766,6 +757,205 @@ LV2_HOOKED_FUNCTION_PRECALL_2(int, post_lv1_call_99_wrapper, (uint64_t *spu_obj,
 
 	return 0;
 }
+
+#if HEN_VW_ENABLED
+#define LV2_BASE                0x8000000000000000ULL
+#define EXPECTED_APPLDR_VTABLE  (LV2_BASE + 0x354D38ULL)
+#define VW_THRESHOLD_MS         2000
+#define VW_POLL_US              100000
+#ifdef DEBUG
+#define VW_LOG(...) DPRINTF(__VA_ARGS__)
+#else
+#define VW_LOG(...) ((void)0)
+#endif
+
+/* One monitored native decrypt at a time. The atomic state owns the
+ * published pointers: the worker cannot acquire them after the caller
+ * claims CLOSING, and the caller cannot clear them during OBSERVING.
+ * This protects watchdog metadata, not the original loader's global state. */
+enum { VW_IDLE, VW_PREPARING, VW_ACTIVE, VW_OBSERVING, VW_CLOSING };
+static volatile int vw_state;
+static volatile int vw_returned;
+static volatile unsigned int vw_epoch, vw_inflight;
+static unsigned int vw_session_epoch;
+static volatile uint64_t *vw_flags;
+static volatile uint32_t *vw_arg2;
+static uint64_t vw_t0, vw_ctx;
+static thread_t vw_thread;
+static int vw_stop_pending, vw_attempted, vw_started;
+
+/* Keep the narrow, firmware-specific checks from branch B. No timeout
+ * status is rewritten here. The intervention itself remains experimental. */
+static int hen_vw_unblock_appldr(uint64_t ms)
+{
+	(void)ms;
+	uint64_t ctx_addr = vw_ctx;
+	volatile uint64_t *flags_ptr = vw_flags;
+	volatile uint32_t *arg2_ptr = vw_arg2;
+	uint64_t *ctx = (uint64_t *)ctx_addr;
+	uint64_t flags, spe_id, st0, st1, st2;
+	volatile uint64_t *sh;
+	uint32_t *code;
+	f_desc_t fd;
+	uint64_t (*get_status)(uint64_t *, uint64_t);
+	int64_t (*post_event)(void *, uint64_t, uint64_t, uint64_t);
+	int64_t post_rc;
+
+	if (!flags_ptr || !arg2_ptr || ctx_addr < LV2_BASE)
+		return 0;
+	flags = *flags_ptr;
+	if (((flags << 24) >> 56) != 0xFF || (flags & 3) != 2 || *arg2_ptr != 0x80000000)
+		return 0;
+	if (*(volatile uint64_t *)ctx_addr != EXPECTED_APPLDR_VTABLE)
+		return -2;
+	spe_id = *(volatile uint64_t *)(ctx_addr + 0x08);
+	if (spe_id != 0xB)
+		return -3;
+	sh = (volatile uint64_t *)ctx[3];
+	if ((uint64_t)sh < LV2_BASE)
+		return -4;
+	if (sh[0xF00/8] != 3 || sh[0xF10/8] != 0)
+		return 0;
+	code = (uint32_t *)MKA(0x34CA4);
+	if (code[0] != 0x7D800026 || code[1] != 0x39600043)
+		return -5;
+	fd.addr = (void *)code;
+	fd.toc = (void *)MKA(TOC);
+	get_status = (void *)&fd;
+	st0 = get_status(ctx, 0);
+	st1 = get_status(ctx, 1);
+	st2 = get_status(ctx, 2);
+	if (st0 || st1 || st2)
+		return 0;
+	if (*(volatile uint32_t *)MKA(0x4EF10) != 0x38630060 ||
+		*(volatile uint32_t *)MKA(0x4EF14) != 0x38E00002 ||
+		*(volatile uint32_t *)MKA(0x34930) != 0xF821FF71 ||
+		*(volatile uint32_t *)MKA(0x4F2D4) != 0xE9230000 ||
+		*(volatile uint32_t *)MKA(0x4EE88) != 0x39600089)
+		return -6;
+	VW_LOG("[VW370] try %lu\n", (unsigned long)ms);
+	/* Recheck the live snapshot after debug I/O. This narrows, but does
+	 * not eliminate, the race with a native completion or another call. */
+	if (*flags_ptr != flags || *arg2_ptr != 0x80000000 ||
+		sh[0xF00/8] != 3 || sh[0xF10/8] != 0 ||
+		__sync_fetch_and_add(&vw_returned, 0) ||
+		__sync_fetch_and_add(&vw_epoch, 0) != vw_session_epoch)
+		return 0;
+	fd.addr = (void *)MKA(0x4EF10);
+	post_event = (void *)&fd;
+	post_rc = post_event(ctx, 2, 1, 0x34);
+	if (post_rc)
+	{
+		VW_LOG("[VW370] post %lx\n", (unsigned long)post_rc);
+		return -7;
+	}
+	/* A successful enqueue is not proof of successful authentication. */
+	vw_stop_pending = 1;
+	return 1;
+}
+
+static void vw_entry(uint64_t arg)
+{
+	(void)arg;
+	while (1)
+	{
+		timer_usleep(VW_POLL_US);
+		if (!__sync_bool_compare_and_swap(&vw_state, VW_ACTIVE, VW_OBSERVING))
+			continue;
+
+		if (!__sync_fetch_and_add(&vw_returned, 0) && !vw_attempted &&
+			__sync_fetch_and_add(&vw_epoch, 0) == vw_session_epoch)
+		{
+			uint64_t ms = (get_ticks() - vw_t0) / 79800;
+			if (ms >= VW_THRESHOLD_MS)
+			{
+				int rc = hen_vw_unblock_appldr(ms);
+				if (rc)
+				{
+					vw_attempted = 1;
+					VW_LOG("[VW370] rc %d\n", rc);
+				}
+			}
+		}
+		/* Full-barrier CAS publishes the pending result before releasing ownership. */
+		__sync_bool_compare_and_swap(&vw_state, VW_OBSERVING, VW_ACTIVE);
+	}
+}
+
+/* A second native call invalidates the first session's epoch and is not
+ * monitored. This detects overlap; it does not serialize the Sony loader. */
+static int vw_begin(uint64_t *ctx, volatile uint64_t *flags, uint32_t *arg2)
+{
+	unsigned int epoch = __sync_add_and_fetch(&vw_epoch, 1);
+	if (__sync_add_and_fetch(&vw_inflight, 1) != 1)
+	{
+		VW_LOG("[VW370] overlap\n");
+		return 0;
+	}
+	if (!__sync_bool_compare_and_swap(&vw_state, VW_IDLE, VW_PREPARING))
+		return 0;
+	if (vw_started < 0)
+	{
+		__sync_bool_compare_and_swap(&vw_state, VW_PREPARING, VW_IDLE);
+		return 0;
+	}
+	if (!vw_started)
+	{
+		int rc = ppu_thread_create(&vw_thread, vw_entry, 0, -0x1D8,
+			0x4000, 0, "hen_vw");
+		if (rc)
+		{
+			VW_LOG("[VW370] thread %x\n", rc);
+			vw_started = -1;
+			__sync_bool_compare_and_swap(&vw_state, VW_PREPARING, VW_IDLE);
+			return 0;
+		}
+		vw_started = 1;
+	}
+	vw_returned = 0;
+	vw_stop_pending = vw_attempted = 0;
+	vw_session_epoch = epoch;
+	vw_ctx = (uint64_t)ctx;
+	vw_flags = flags;
+	vw_arg2 = arg2;
+	vw_t0 = get_ticks();
+	__sync_bool_compare_and_swap(&vw_state, VW_PREPARING, VW_ACTIVE);
+	return 1;
+}
+
+/* Wait only for an outstanding observation, not for the two-second timer.
+ * There is intentionally no unsafe timeout that would free live pointers.
+ * If the worker stalls in a native routine this wait can still stall. */
+static void vw_finish(int owned, uint64_t *ctx, int ret, uint32_t code)
+{
+	if (owned)
+	{
+		while (!__sync_bool_compare_and_swap(&vw_state, VW_ACTIVE, VW_CLOSING))
+			timer_usleep(1000);
+		if (vw_stop_pending && ret == 0 && code == 0x34)
+		{
+			/* Same deferred cleanup as branch B, after the native wait returns.
+			 * Keep the original caller context and do not infer success from flags. */
+			f_desc_t fd;
+			void (*stop_spe)(void *);
+			fd.addr = (void *)MKA(0x34930);
+			fd.toc = (void *)MKA(TOC);
+			stop_spe = (void *)&fd;
+			VW_LOG("[VW370] stop begin\n");
+			stop_spe(ctx);
+			VW_LOG("[VW370] stop done\n");
+		}
+		else if (vw_stop_pending)
+			VW_LOG("[VW370] mismatch %x %x\n", ret, code);
+		vw_flags = NULL;
+		vw_arg2 = NULL;
+		vw_ctx = 0;
+		vw_stop_pending = 0;
+		__sync_bool_compare_and_swap(&vw_state, VW_CLOSING, VW_IDLE);
+	}
+	__sync_sub_and_fetch(&vw_inflight, 1);
+}
+#endif /* HEN_VW_ENABLED */
 
 LV2_PATCHED_FUNCTION(int, modules_patching, (uint64_t *arg1, uint32_t *arg2))
 {
@@ -830,9 +1020,7 @@ LV2_PATCHED_FUNCTION(int, modules_patching, (uint64_t *arg1, uint32_t *arg2))
 		{
 			if (keyIndex >= N_SPRX_KEYS_1)
 			{
-				#ifdef DEBUG
-					DPRINTF("This key is not implemented yet: %lx:%x\n", magic, keyIndex);
-				#endif
+				/* Omit unrelated key-index diagnostic in the size-limited build. */
 			}
 			else
 			{
@@ -844,9 +1032,7 @@ LV2_PATCHED_FUNCTION(int, modules_patching, (uint64_t *arg1, uint32_t *arg2))
 		{
 			if (keyIndex >= N_SPRX_KEYS_2)
 			{
-				#ifdef DEBUG
-					DPRINTF("This key is not implemented yet: %lx:%x\n", magic, keyIndex);
-				#endif
+				/* Omit unrelated key-index diagnostic in the size-limited build. */
 			}
 			else
 			{
@@ -902,7 +1088,31 @@ LV2_PATCHED_FUNCTION(int, modules_patching, (uint64_t *arg1, uint32_t *arg2))
 	}
 	else
 	{
+#if HEN_VW_ENABLED
+		int vw_owned = vw_begin(arg1, &ptr[0x10/8], arg2);
+		int rt_ret = decrypt_func(arg1, arg2);
+		/* Publish native completion before any debug I/O. */
+		if (vw_owned)
+			__sync_bool_compare_and_swap(&vw_returned, 0, 1);
+#ifdef DEBUG
+		/* Keep native errors and HDD final completions; watchdog try logs
+		 * already carry the elapsed time at intervention. */
+		if (rt_ret || *arg2 == 0x34)
+			VW_LOG("[VW370] c %x %x %lx\n", rt_ret, *arg2, ptr[0x10/8]);
+#endif
+		vw_finish(vw_owned, arg1, rt_ret, *arg2);
+		/* Drop the old 3.6.F timeout fallback: never write a success stop code
+		 * on a native error. Do not hash/patch a buffer after a failed decrypt.
+		 * The original upper caller may still panic; this is not a fail-safe. */
+		if (rt_ret)
+		{
+			total = 0;
+			buf = NULL;
+			return rt_ret;
+		}
+#else
 		decrypt_func(arg1, arg2);
+#endif
 		buf = (uint32_t *)saved_buf;
 	}
 
@@ -932,10 +1142,6 @@ LV2_PATCHED_FUNCTION(int, modules_patching, (uint64_t *arg1, uint32_t *arg2))
 		hash = ((hash << 32) & 0xfffff00000000000) | (total);  //20 bits check, prevent diferent hash just because of minor changes
 	#endif
 		total = 0;
-
-		#ifdef DEBUG
-			DPRINTF("hash = %lx\n", hash);
-		#endif
 
 		switch(hash)
 		{
@@ -1191,7 +1397,7 @@ int prx_unload_vsh_plugin(unsigned int slot)
 	sys_prx_id_t prx;
 
 	#ifdef DEBUG
-		DPRINTF("Trying to unload vsh plugin %x\n", slot);
+		//DPRINTF("Trying to unload vsh plugin %x\n", slot);
 	#endif
 
 	if (slot >= MAX_VSH_PLUGINS)
@@ -1218,13 +1424,9 @@ int prx_unload_vsh_plugin(unsigned int slot)
 	{
 		vsh_plugins[slot] = 0;
 		#ifdef DEBUG
-			DPRINTF("Vsh plugin unloaded succesfully!\n");
+			//DPRINTF("Vsh plugin unloaded succesfully!\n");
 		#endif
 	}
-	#ifdef DEBUG
-		else
-			DPRINTF("Unload failed : %x!\n", ret);
-	#endif
 
 	return ret;
 }
@@ -1410,7 +1612,10 @@ void load_boot_plugins_kernel(void)
 
 				if (ret >= 0)
 				{
+					/* Unrelated success trace: retain only the original Release behavior. */
+#ifndef DEBUG
 					DPRINTF("Load boot plugin %s -> %x\n", path, current_slot_kernel);
+#endif
 					current_slot_kernel++;
 					num_loaded_kernel++;
 			         }
@@ -1476,7 +1681,10 @@ void load_boot_plugins(void)
 
 				if (ret >= 0)
 				{
+					/* Unrelated success trace: retain only the original Release behavior. */
+#ifndef DEBUG
 					DPRINTF("Load boot plugin %s -> %x\n", path, current_slot);
+#endif
 					current_slot++;
 					num_loaded++;
 			}
@@ -1492,24 +1700,6 @@ void load_boot_plugins(void)
 
 	// EVILNAT END
 }
-
-#ifdef DEBUG
-	LV2_HOOKED_FUNCTION_PRECALL_SUCCESS_8(int, create_process_common_hooked, (process_t parent, uint32_t *pid, int fd, char *path, int r7, uint64_t r8, uint64_t r9, void *argp, uint64_t args, void *argp_user, uint64_t sp_80, void **sp_88, uint64_t *sp_90, process_t *process, uint64_t *sp_A0, uint64_t *sp_A8))
-	{
-		char *parent_name = get_process_name(parent);
-		DPRINTF("PROCESS %s (%s) (%08X) created from parent process: %s\n", path, get_process_name(*process), *pid, ((int64_t)parent_name < 0) ? parent_name : "KERNEL");
-
-		return 0;
-	}
-
-	LV2_HOOKED_FUNCTION_POSTCALL_8(void, create_process_common_hooked_pre, (process_t parent, uint32_t *pid, int fd, char *path, int r7, uint64_t r8, uint64_t r9, void *argp, uint64_t args, void *argp_user, uint64_t sp_80, void **sp_88, uint64_t *sp_90, process_t *process, uint64_t *sp_A0, uint64_t *sp_A8))
-	{
-		#ifdef DEBUG
-			//DPRINTF("Pre-process\n");
-		#endif
-	}
-
-#endif
 
 void modules_patch_init(void)
 {
