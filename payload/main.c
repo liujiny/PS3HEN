@@ -557,6 +557,46 @@ void lv1_poke_114(uint64_t _addr, uint64_t value)
 	return;
 }
 
+// BEGIN lv1 pattern patch (inserted after lv1_poke_114)
+/* LV1 pattern 4800E095 2F830000 38600001 419E0020 ->
+ * 60000000 2F830000 38600001 48000020, at known table-relative
+ * placements only (HFW 0xF2D70, 4000 0x11AD70, CFW 0xA3D70
+ * already patched).  Enable-only, no scan/rollback/DPRINTF:
+ * debug stage2 has no room.  Returns 0 applied, 1 already,
+ * -1 no LV1 peek/poke, -2 not found, -3 ambiguous, -4 verify
+ * failed.  Only after BadWDSD hvcall 114 is unrestricted. */
+int hen_lv1_pattern_patch_enable(void)
+{
+	static const int32_t deltas[3] = { -2621336, -2457496, -2944920 };
+	int i, hits = 0;
+	uint64_t addr = 0;
+
+	if (!BadWDSD_IsExploited())
+		return -1;
+	for (i = 0; i < 3; i++) {
+		uint64_t cand = 0x372D08ULL + (uint64_t)(int64_t)deltas[i];
+		uint64_t q0 = lv1_peek_114(cand), q1 = lv1_peek_114(cand + 8);
+
+		if ((q0 == 0x4800E0952F830000ULL && q1 == 0x38600001419E0020ULL) ||
+		    (q0 == 0x600000002F830000ULL && q1 == 0x3860000148000020ULL)) {
+			addr = cand;
+			hits++;
+			if (q0 == 0x600000002F830000ULL)
+				hits += 10;
+		}
+	}
+	if (hits == 11)
+		return 1;
+	if (hits != 1)
+		return hits ? -3 : -2;
+	lv1_poke_114(addr, 0x600000002F830000ULL);
+	lv1_poke_114(addr + 8, 0x3860000148000020ULL);
+	return lv1_peek_114(addr) == 0x600000002F830000ULL &&
+		lv1_peek_114(addr + 8) == 0x3860000148000020ULL ? 0 : -4;
+}
+int hen_lv1_pattern_patch_disable(void) { return -1; }
+// END lv1 pattern patch
+
 // frameshift only install some of our hvcalls, so don't rely on this one
 uint32_t BadWDSD_IsHvcallInstalled()
 {
@@ -573,8 +613,12 @@ void BadWDSD_TryInstallHvcall()
 	if (!BadWDSD_IsExploited())
 		return;
 
-	if (is_hen_lv1())
+	if (is_hen_lv1()) {
+		/* LV1 peek/poke already working: still apply the
+		 * pattern patch, it is idempotent. */
+		hen_lv1_pattern_patch_enable();
 		return;
+	}
 
 #ifdef DEBUG
 	DPRINTF("BadWDSD_TryInstallHvcall()\n");
@@ -681,6 +725,10 @@ void BadWDSD_TryInstallHvcall()
 #ifdef DEBUG
 	DPRINTF("Install success!\n");
 #endif
+
+	/* LV1 peek/poke is working now: apply the pattern patch
+	 * through lv1_poke_114(). */
+	hen_lv1_pattern_patch_enable();
 }
 
 LV2_SYSCALL2(uint64_t, sys_cfw_peek_lv1, (uint64_t _addr))

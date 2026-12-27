@@ -81,10 +81,15 @@ void *main(void)
 	size=*(uint64_t *)(STAGE2_LOCATION-8);
 	if(size) // Thanks to @aldostools, this will prevent hang if binary does not have stage2
 	{
-		stage2=alloc(size,0x27);
-		if (stage2)
-		{		
-			memcpy(stage2,(void *)STAGE2_LOCATION,size);
+		for(uint8_t alloc_retry = 0; alloc_retry < 10; alloc_retry++)
+		{
+			stage2=alloc(size,0x27);
+			if (stage2)
+			{
+				memcpy(stage2,(void *)STAGE2_LOCATION,size);
+				break;
+			}
+			timer_usleep(100000);
 		}
 	}
 	
@@ -92,22 +97,23 @@ void *main(void)
 	{
 		uint64_t header_len=*(uint64_t *)(SPRX_LOCATION+0x10);
 		uint64_t data_len=*(uint64_t *)(SPRX_LOCATION+0x18);
-		uint64_t size=header_len+data_len;
-		uint64_t size1;
-		for(uint8_t retry = 0; retry < 10; retry++)
+		uint64_t sprx_size=header_len+data_len;
+		uint64_t size1=0;
+		for(uint8_t retry = 0; retry < 25; retry++)
 		{
 			timer_usleep(100000);
 			if(cellFsOpen("/dev_hdd0/HENplugin.sprx",CELL_FS_O_WRONLY|CELL_FS_O_CREAT|CELL_FS_O_TRUNC, &dst, 0666, NULL, 0)==0)
 			{
-				cellFsWrite(dst, (void*)SPRX_LOCATION, size, &size1);
+				size1 = 0;
+				int wret = cellFsWrite(dst, (void*)SPRX_LOCATION, sprx_size, &size1);
 				cellFsClose(dst);
-				uint32_t sce_bytes=0x53434500;
-				*(uint32_t *)0x8a000000=sce_bytes; //hen check
-				timer_usleep(200000);
-				if(size1>=size)
+				if(wret==0 && size1>=sprx_size)
+				{
+					uint32_t sce_bytes=0x53434500;
+					*(uint32_t *)0x8a000000=sce_bytes; //hen check
+					timer_usleep(200000);
 					return stage2;
-				else
-					break;
+				}
 			}
 		}
 	}
