@@ -42,18 +42,6 @@
 #define MAX_BOOT_PLUGINS_KERNEL			5
 //#define PRX_PATH					"/dev_flash/vsh/module/webftp_server.sprx"
 
-/* 3.7.1 experimental branch C: native loader monitoring, 4.93 CEX only.
- * Disable with -DHEN_APPLDR_EXPERIMENT=0 for a same-source control build.
- * This is not an official release or a validated authentication fix. */
-#ifndef HEN_APPLDR_EXPERIMENT
-#define HEN_APPLDR_EXPERIMENT 1
-#endif
-#if HEN_APPLDR_EXPERIMENT && defined(FIRMWARE_4_93)
-#define HEN_VW_ENABLED 1
-#else
-#define HEN_VW_ENABLED 0
-#endif
-
 LV2_EXPORT int decrypt_func(uint64_t *, uint32_t *);
 
 typedef struct
@@ -668,8 +656,80 @@ struct SceProgramIdentHeader_s
     uint64_t padding;
 };
 
-LV2_HOOKED_FUNCTION_PRECALL_2(int, post_lv1_call_99_wrapper, (uint64_t *spu_obj, uint64_t *spu_args))
+/* SELF loader synchronization and recovery support (from 3.8.6/test2). */
+
+/* First loader message: event queue at object + 0x80, first element at queue + 0x48. */
+#define LOADER_READY(obj)	(*(volatile uint64_t *)((uint64_t)(obj) + 0x80 + 0x48) != 0)
+
+#define TICKS(ms)		((ms) * 79800ULL)
+#define LOADER_MAX		TICKS(5000)
+
+static volatile uint64_t loader_end;
+static volatile uint64_t check_end;
+static volatile uint64_t last_sent;
+
+#ifdef DEBUG
+	/* Last request before the final check or within its first 200 ms (port << 16 | service number). */
+	static volatile uint64_t last_request;
+	static volatile unsigned int last_id;
+#endif
+
+/* Delay system-controller requests while the SELF loader is active. */
+LV2_HOOKED_FUNCTION_POSTCALL_3(void, uart_send_hook, (uint64_t *port, void *data, uint64_t size))
 {
+	volatile uint64_t *end = (*port == 2) ? &loader_end : &check_end;
+
+	#ifdef DEBUG
+		uint64_t now = get_ticks();
+
+		if (check_end == 0 || now + LOADER_MAX - check_end < TICKS(200))
+		{
+			last_request = now;
+			last_id = (*port << 16) | *(uint16_t *)(data + 8);
+		}
+	#endif
+
+	while (*end - get_ticks() <= LOADER_MAX)	/* Unsigned subtraction is false when end is zero or expired. */
+		timer_usleep(2000);
+
+	if (*port == 2)
+		last_sent = get_ticks();
+}
+
+static __attribute__((noinline)) void loader_call(uint64_t func, uint64_t *obj, uint64_t a, uint64_t b, uint64_t c)
+{
+	f_desc_t f;
+	void (*call)(uint64_t *, uint64_t, uint64_t, uint64_t) = get_function_ptr(func, &f);
+
+	call(obj, a, b, c);
+}
+
+/* This hook runs immediately before the loader starts (POSTCALL). */
+LV2_HOOKED_FUNCTION_POSTCALL_2(int, post_lv1_call_99_wrapper, (uint64_t *spu_obj, uint64_t *spu_args))
+{
+	#ifdef DEBUG
+		uint64_t before = get_ticks();
+	#endif
+
+	/* Let the current system-controller request finish before holding later requests. */
+	loader_end = check_end = 0;
+	int locked = (mutex_lock(syscon_mutex, 2000000) == 0);	/* Wait at most two seconds. */
+	loader_end = get_ticks() + LOADER_MAX;
+
+	if (locked)
+		mutex_unlock(syscon_mutex);
+
+	/* Requests without an answer (LEDs and buzzer) do not take this mutex. */
+	while (get_ticks() - last_sent < TICKS(50))
+		timer_usleep(1000);
+
+	#ifdef DEBUG
+		int waited = (int)((get_ticks() - before) / 79800);
+
+		if (waited)
+			DPRINTF("[SELF] waited %d ms for the system controller\n", waited);
+	#endif
+
 	sleep_done=1;
 	process_t process = get_current_process();
 
@@ -694,205 +754,6 @@ LV2_HOOKED_FUNCTION_PRECALL_2(int, post_lv1_call_99_wrapper, (uint64_t *spu_obj,
 	 * sleep_done gating delay around SELF authentication. */
 	return 0;
 }
-
-#if HEN_VW_ENABLED
-#define LV2_BASE                0x8000000000000000ULL
-#define EXPECTED_APPLDR_VTABLE  (LV2_BASE + 0x354D38ULL)
-#define VW_THRESHOLD_MS         2000
-#define VW_POLL_US              100000
-#ifdef DEBUG
-#define VW_LOG(...) DPRINTF(__VA_ARGS__)
-#else
-#define VW_LOG(...) ((void)0)
-#endif
-
-/* One monitored native decrypt at a time. The atomic state owns the
- * published pointers: the worker cannot acquire them after the caller
- * claims CLOSING, and the caller cannot clear them during OBSERVING.
- * This protects watchdog metadata, not the original loader's global state. */
-enum { VW_IDLE, VW_PREPARING, VW_ACTIVE, VW_OBSERVING, VW_CLOSING };
-static volatile int vw_state;
-static volatile int vw_returned;
-static volatile unsigned int vw_epoch, vw_inflight;
-static unsigned int vw_session_epoch;
-static volatile uint64_t *vw_flags;
-static volatile uint32_t *vw_arg2;
-static uint64_t vw_t0, vw_ctx;
-static thread_t vw_thread;
-static int vw_stop_pending, vw_attempted, vw_started;
-
-/* Keep the narrow, firmware-specific checks from branch B. No timeout
- * status is rewritten here. The intervention itself remains experimental. */
-static int hen_vw_unblock_appldr(uint64_t ms)
-{
-	(void)ms;
-	uint64_t ctx_addr = vw_ctx;
-	volatile uint64_t *flags_ptr = vw_flags;
-	volatile uint32_t *arg2_ptr = vw_arg2;
-	uint64_t *ctx = (uint64_t *)ctx_addr;
-	uint64_t flags, spe_id, st0, st1, st2;
-	volatile uint64_t *sh;
-	uint32_t *code;
-	f_desc_t fd;
-	uint64_t (*get_status)(uint64_t *, uint64_t);
-	int64_t (*post_event)(void *, uint64_t, uint64_t, uint64_t);
-	int64_t post_rc;
-
-	if (!flags_ptr || !arg2_ptr || ctx_addr < LV2_BASE)
-		return 0;
-	flags = *flags_ptr;
-	if (((flags << 24) >> 56) != 0xFF || (flags & 3) != 2 || *arg2_ptr != 0x80000000)
-		return 0;
-	if (*(volatile uint64_t *)ctx_addr != EXPECTED_APPLDR_VTABLE)
-		return -2;
-	spe_id = *(volatile uint64_t *)(ctx_addr + 0x08);
-	if (spe_id != 0xB)
-		return -3;
-	sh = (volatile uint64_t *)ctx[3];
-	if ((uint64_t)sh < LV2_BASE)
-		return -4;
-	if (sh[0xF00/8] != 3 || sh[0xF10/8] != 0)
-		return 0;
-	code = (uint32_t *)MKA(0x34CA4);
-	if (code[0] != 0x7D800026 || code[1] != 0x39600043)
-		return -5;
-	fd.addr = (void *)code;
-	fd.toc = (void *)MKA(TOC);
-	get_status = (void *)&fd;
-	st0 = get_status(ctx, 0);
-	st1 = get_status(ctx, 1);
-	st2 = get_status(ctx, 2);
-	if (st0 || st1 || st2)
-		return 0;
-	if (*(volatile uint32_t *)MKA(0x4EF10) != 0x38630060 ||
-		*(volatile uint32_t *)MKA(0x4EF14) != 0x38E00002 ||
-		*(volatile uint32_t *)MKA(0x34930) != 0xF821FF71 ||
-		*(volatile uint32_t *)MKA(0x4F2D4) != 0xE9230000 ||
-		*(volatile uint32_t *)MKA(0x4EE88) != 0x39600089)
-		return -6;
-	VW_LOG("[VW370] try %lu\n", (unsigned long)ms);
-	/* Recheck the live snapshot after debug I/O. This narrows, but does
-	 * not eliminate, the race with a native completion or another call. */
-	if (*flags_ptr != flags || *arg2_ptr != 0x80000000 ||
-		sh[0xF00/8] != 3 || sh[0xF10/8] != 0 ||
-		__sync_fetch_and_add(&vw_returned, 0) ||
-		__sync_fetch_and_add(&vw_epoch, 0) != vw_session_epoch)
-		return 0;
-	fd.addr = (void *)MKA(0x4EF10);
-	post_event = (void *)&fd;
-	post_rc = post_event(ctx, 2, 1, 0x34);
-	if (post_rc)
-	{
-		VW_LOG("[VW370] post %lx\n", (unsigned long)post_rc);
-		return -7;
-	}
-	/* A successful enqueue is not proof of successful authentication. */
-	vw_stop_pending = 1;
-	return 1;
-}
-
-static void vw_entry(uint64_t arg)
-{
-	(void)arg;
-	while (1)
-	{
-		timer_usleep(VW_POLL_US);
-		if (!__sync_bool_compare_and_swap(&vw_state, VW_ACTIVE, VW_OBSERVING))
-			continue;
-
-		if (!__sync_fetch_and_add(&vw_returned, 0) && !vw_attempted &&
-			__sync_fetch_and_add(&vw_epoch, 0) == vw_session_epoch)
-		{
-			uint64_t ms = (get_ticks() - vw_t0) / 79800;
-			if (ms >= VW_THRESHOLD_MS)
-			{
-				int rc = hen_vw_unblock_appldr(ms);
-				if (rc)
-				{
-					vw_attempted = 1;
-					VW_LOG("[VW370] rc %d\n", rc);
-				}
-			}
-		}
-		/* Full-barrier CAS publishes the pending result before releasing ownership. */
-		__sync_bool_compare_and_swap(&vw_state, VW_OBSERVING, VW_ACTIVE);
-	}
-}
-
-/* A second native call invalidates the first session's epoch and is not
- * monitored. This detects overlap; it does not serialize the Sony loader. */
-static int vw_begin(uint64_t *ctx, volatile uint64_t *flags, uint32_t *arg2)
-{
-	unsigned int epoch = __sync_add_and_fetch(&vw_epoch, 1);
-	if (__sync_add_and_fetch(&vw_inflight, 1) != 1)
-	{
-		VW_LOG("[VW370] overlap\n");
-		return 0;
-	}
-	if (!__sync_bool_compare_and_swap(&vw_state, VW_IDLE, VW_PREPARING))
-		return 0;
-	if (vw_started < 0)
-	{
-		__sync_bool_compare_and_swap(&vw_state, VW_PREPARING, VW_IDLE);
-		return 0;
-	}
-	if (!vw_started)
-	{
-		int rc = ppu_thread_create(&vw_thread, vw_entry, 0, -0x1D8,
-			0x4000, 0, "hen_vw");
-		if (rc)
-		{
-			VW_LOG("[VW370] thread %x\n", rc);
-			vw_started = -1;
-			__sync_bool_compare_and_swap(&vw_state, VW_PREPARING, VW_IDLE);
-			return 0;
-		}
-		vw_started = 1;
-	}
-	vw_returned = 0;
-	vw_stop_pending = vw_attempted = 0;
-	vw_session_epoch = epoch;
-	vw_ctx = (uint64_t)ctx;
-	vw_flags = flags;
-	vw_arg2 = arg2;
-	vw_t0 = get_ticks();
-	__sync_bool_compare_and_swap(&vw_state, VW_PREPARING, VW_ACTIVE);
-	return 1;
-}
-
-/* Wait only for an outstanding observation, not for the two-second timer.
- * There is intentionally no unsafe timeout that would free live pointers.
- * If the worker stalls in a native routine this wait can still stall. */
-static void vw_finish(int owned, uint64_t *ctx, int ret, uint32_t code)
-{
-	if (owned)
-	{
-		while (!__sync_bool_compare_and_swap(&vw_state, VW_ACTIVE, VW_CLOSING))
-			timer_usleep(1000);
-		if (vw_stop_pending && ret == 0 && code == 0x34)
-		{
-			/* Same deferred cleanup as branch B, after the native wait returns.
-			 * Keep the original caller context and do not infer success from flags. */
-			f_desc_t fd;
-			void (*stop_spe)(void *);
-			fd.addr = (void *)MKA(0x34930);
-			fd.toc = (void *)MKA(TOC);
-			stop_spe = (void *)&fd;
-			VW_LOG("[VW370] stop begin\n");
-			stop_spe(ctx);
-			VW_LOG("[VW370] stop done\n");
-		}
-		else if (vw_stop_pending)
-			VW_LOG("[VW370] mismatch %x %x\n", ret, code);
-		vw_flags = NULL;
-		vw_arg2 = NULL;
-		vw_ctx = 0;
-		vw_stop_pending = 0;
-		__sync_bool_compare_and_swap(&vw_state, VW_CLOSING, VW_IDLE);
-	}
-	__sync_sub_and_fetch(&vw_inflight, 1);
-}
-#endif /* HEN_VW_ENABLED */
 
 LV2_PATCHED_FUNCTION(int, modules_patching, (uint64_t *arg1, uint32_t *arg2))
 {
@@ -1025,33 +886,54 @@ LV2_PATCHED_FUNCTION(int, modules_patching, (uint64_t *arg1, uint32_t *arg2))
 	}
 	else
 	{
-#if HEN_VW_ENABLED
-		int vw_owned = vw_begin(arg1, &ptr[0x10/8], arg2);
-		int rt_ret = decrypt_func(arg1, arg2);
-		/* Publish native completion before any debug I/O. */
-		if (vw_owned)
-			__sync_bool_compare_and_swap(&vw_returned, 0, 1);
-#ifdef DEBUG
-		/* Keep native errors and HDD final completions; watchdog try logs
-		 * already carry the elapsed time at intervention. */
-		if (rt_ret || *arg2 == 0x34)
-			VW_LOG("[VW370] c %x %x %lx\n", rt_ret, *arg2, ptr[0x10/8]);
-#endif
-		vw_finish(vw_owned, arg1, rt_ret, *arg2);
-		/* Drop the old 3.6.F timeout fallback: never write a success stop code
-		 * on a native error. Do not hash/patch a buffer after a failed decrypt.
-		 * The original upper caller may still panic; this is not a fail-safe. */
+		int rt_ret, lost = 0;
+		uint64_t start = get_ticks();
+
+		/* Final SELF-loader check. */
+		if (((uint8_t *)ptr)[0x13] == 0xFF)
+		{
+			loader_end = check_end = start + LOADER_MAX;
+
+			while (!LOADER_READY(arg1) && get_ticks() - start < TICKS(2000))
+				timer_usleep(1000);
+
+			/* Recover if LV2 did not receive the loader response. */
+			lost = !LOADER_READY(arg1) && (ptr[0x10/8] & 3) == 2;
+			if (lost)
+			{
+				#ifdef DEBUG
+					DPRINTF("[SELF] retry after %d ms\n", (int)((get_ticks() - start) / 79800));
+				#endif
+				loader_call(loader_event_symbol, arg1, 2, 1, 0x34);
+			}
+		}
+
+		rt_ret = decrypt_func(arg1, arg2);
+
+		if (lost)
+			loader_call(loader_stop_symbol, arg1, 0, 0, 0);
+
+		#ifdef DEBUG
+			/* Log the result, flags, duration, and last system-controller request. */
+			if (((uint8_t *)ptr)[0x13] && *arg2 != 0x2C)
+				DPRINTF("[SELF] result %x %x %lx %d %x %d\n", rt_ret, *arg2, ptr[0x10/8], (int)((get_ticks() - start) / 79800), last_id, (int)((int64_t)(last_request - start) / 79800));
+		#endif
+
 		if (rt_ret)
 		{
+			if (((uint8_t *)ptr)[0x13] == 0xFF)
+				loader_end = check_end = 0;
 			total = 0;
 			buf = NULL;
 			return rt_ret;
 		}
-#else
-		decrypt_func(arg1, arg2);
-#endif
+
 		buf = (uint32_t *)saved_buf;
 	}
+
+	/* Clear loader state after the final response. */
+	if (((uint8_t *)ptr)[0x13] == 0xFF)
+		loader_end = check_end = 0;
 
 	total += ptr32[4/4];
 
@@ -1312,7 +1194,7 @@ int prx_load_vsh_plugin(unsigned int slot, char *path, void *arg, uint32_t arg_s
 		prx_unload_module(prx, vsh_process);
 	}
 
-	#ifndef  DEBUG
+	#ifdef DEBUG
 		DPRINTF("Vsh plugin load: %x\n", ret);
 	#endif
 
@@ -1549,10 +1431,9 @@ void load_boot_plugins_kernel(void)
 
 				if (ret >= 0)
 				{
-					/* Unrelated success trace: retain only the original Release behavior. */
-#ifndef DEBUG
+					#ifdef DEBUG
 					DPRINTF("Load boot plugin %s -> %x\n", path, current_slot_kernel);
-#endif
+					#endif
 					current_slot_kernel++;
 					num_loaded_kernel++;
 			         }
@@ -1623,10 +1504,9 @@ void load_boot_plugins(void)
 
 				if (ret >= 0)
 				{
-					/* Unrelated success trace: retain only the original Release behavior. */
-#ifndef DEBUG
+					#ifdef DEBUG
 					DPRINTF("Load boot plugin %s -> %x\n", path, current_slot);
-#endif
+					#endif
 					current_slot++;
 					num_loaded++;
 			}
@@ -1659,7 +1539,8 @@ void load_boot_plugins(void)
 
 void modules_patch_init(void)
 {
-	hook_function_with_precall(lv1_call_99_wrapper_symbol, post_lv1_call_99_wrapper, 2);
+	hook_function_with_postcall(lv1_call_99_wrapper_symbol, post_lv1_call_99_wrapper, 2);
+	hook_function_with_postcall(uart_send_symbol, uart_send_hook, 3);
 	patch_call(patch_func2_offset, modules_patching);
 	hook_function_with_cond_postcall(modules_verification_symbol, pre_modules_verification, 2);
 	hook_function_with_postcall(map_process_memory_symbol, pre_map_process_memory, 7);
@@ -1682,7 +1563,8 @@ void unhook_all_modules(void)
 	
 	clear_icache((void *)MKA(patch_func2_offset),4);
 	do_patch32(MKA(decrypt_func_symbol+0x40),0x419e0020);
-	unhook_function_with_precall(lv1_call_99_wrapper_symbol, post_lv1_call_99_wrapper, 2);
+	unhook_function_with_postcall(lv1_call_99_wrapper_symbol, post_lv1_call_99_wrapper, 2);
+	unhook_function_with_postcall(uart_send_symbol, uart_send_hook, 3);
 	unhook_function_with_cond_postcall(modules_verification_symbol, pre_modules_verification, 2);
 	unhook_function_with_postcall(map_process_memory_symbol, pre_map_process_memory, 7);
 	

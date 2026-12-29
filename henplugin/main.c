@@ -263,153 +263,6 @@ uint64_t lv1_peek(uint64_t addr)
 	return_to_user_prog(uint64_t);
 }
 
-/*
- * Stage6-lite lv1 payload uploader / installer for 4.93 CEX (research).
- *
- * Opt in with:
- *   /dev_hdd0/hen/toggles/stage6lite.on
- * and place the 105040-byte payload at:
- *   /dev_hdd0/ps3rawps2/stage6lite.bin
- *
- * Default is probe-only mode: the hooks count the type-2 lv2ldr request and
- * write the stock RUNCNTL=3, without replacing the loader. To enable the full
- * loader replacement, also create /dev_hdd0/hen/toggles/stage6lite_full.on.
- * The default probe counters remain readable at lv1 0x20199e0/0x2019a00 until
- * reboot. A short report is written to /dev_hdd0/tmp/stage6lite.probe.txt on
- * each HEN start while stage6lite.on exists.
- */
-#define STAGE6_PAYLOAD_BASE       0x02000000ULL
-#define STAGE6_PAYLOAD_SIZE       105040ULL
-#define STAGE6_PAYLOAD_FNV64      0xbcf0a412df7da6f5ULL
-#define STAGE6_PROBE_SPUID_ADDR   0x020199e0ULL
-#define STAGE6_PROBE_COUNT_ADDR   0x02019a00ULL
-
-static void stage6_lv1_poke(uint64_t addr, uint64_t val)
-{
-	system_call_2(9, addr, val);
-}
-
-static void stage6lite_write_probe_report(void)
-{
-	CellFsStat toggle_stat;
-	uint64_t ctl, counters;
-	unsigned int spu_id, probe_only, count;
-	char line[192];
-	int fd, n;
-	uint64_t written;
-
-	if (cellFsStat("/dev_hdd0/hen/toggles/stage6lite.on", &toggle_stat) != 0)
-		return;
-	ctl = lv1_peek(STAGE6_PROBE_SPUID_ADDR);
-	counters = lv1_peek(STAGE6_PROBE_COUNT_ADDR);
-	spu_id = (unsigned int)(ctl >> 32);
-	probe_only = (unsigned int)ctl;
-	count = (unsigned int)(counters >> 32);
-	n = snprintf(line, sizeof(line),
-		"stage6lite probe: count=%u spu_id=%u probe_only=%u ctl=0x%016llx counters=0x%016llx\n",
-		count, spu_id, probe_only, (unsigned long long)ctl,
-		(unsigned long long)counters);
-	if (n <= 0)
-		return;
-	if (n >= (int)sizeof(line))
-		n = (int)sizeof(line) - 1;
-	fd = -1;
-	if (cellFsOpen("/dev_hdd0/tmp/stage6lite.probe.txt",
-		CELL_FS_O_WRONLY | CELL_FS_O_CREAT | CELL_FS_O_TRUNC,
-		&fd, NULL, 0) != 0)
-		return;
-	cellFsWrite(fd, line, (uint64_t)n, &written);
-	cellFsClose(fd);
-}
-
-static uint64_t stage6_fnval64_update(uint64_t h, unsigned char b)
-{
-	/* FNV-1a 64-bit: integrity check of the fixed-size payload file. */
-	h ^= (uint64_t)b;
-	return h * 1099511628211ULL;
-}
-
-static void install_stage6lite_if_enabled(void)
-{
-	typedef struct {
-		uint64_t addr;
-		uint64_t stock;
-		uint32_t branch;
-	} stage6_patch_t;
-	static const stage6_patch_t patches[] = {
-		{ 0x2b312cULL, 0x7c0006ace922cf20ULL, 0x49d4cf08U },
-		{ 0x2b3664ULL, 0xe922cf2078639b24ULL, 0x49d4ca04U },
-		{ 0x319cdcULL, 0xe9430000e9630008ULL, 0x49ce63c0U },
-		{ 0x2b3684ULL, 0xe922cf2078639b24ULL, 0x49d4c97cU },
-		{ 0x2b4ea8ULL, 0xf821ff617c0802a6ULL, 0x49d4b228U }
-	};
-	CellFsStat toggle_stat, full_stat;
-	static unsigned char buf[4096];
-	uint64_t total, got, h, value;
-	unsigned int i, j;
-	int fd;
-
-	if ((frameshift_active == 0) && (badwdsd_active == 0))
-		return;
-	if (cellFsStat("/dev_hdd0/hen/toggles/stage6lite.on", &toggle_stat) != 0)
-		return;
-
-	/* Report the previous boot's probe counters before installing again. */
-	stage6lite_write_probe_report();
-
-	/* Never touch the code while any hook is already installed. */
-	for (i = 0; i < (sizeof(patches) / sizeof(patches[0])); i++) {
-		if (lv1_peek(patches[i].addr) != patches[i].stock)
-			return;
-	}
-
-	fd = -1;
-	if (cellFsOpen("/dev_hdd0/ps3rawps2/stage6lite.bin", CELL_FS_O_RDONLY,
-		&fd, NULL, 0) != 0)
-		return;
-
-	total = 0;
-	h = 1469598103934665603ULL;
-	while (total < STAGE6_PAYLOAD_SIZE) {
-		uint64_t want = STAGE6_PAYLOAD_SIZE - total;
-		if (want > sizeof(buf))
-			want = sizeof(buf);
-		got = 0;
-		if (cellFsRead(fd, buf, want, &got) != 0 || got == 0 ||
-		    (got & 7ULL) != 0)
-			goto done;
-		for (i = 0; i < (unsigned int)got; i++)
-			h = stage6_fnval64_update(h, buf[i]);
-		for (i = 0; i < (unsigned int)got; i += 8) {
-			value = 0;
-			for (j = 0; j < 8; j++)
-				value = (value << 8) | buf[i + j];
-			stage6_lv1_poke(STAGE6_PAYLOAD_BASE + total + i, value);
-		}
-		total += got;
-	}
-	cellFsClose(fd);
-	fd = -1;
-	if (total != STAGE6_PAYLOAD_SIZE || h != STAGE6_PAYLOAD_FNV64)
-		return;
-
-	/* Default is probe-only. Full toggle clears the u64 holding spu_id and
-	 * probe_only (both u32, big-endian): initial value ffffffff00000001. */
-	if (cellFsStat("/dev_hdd0/hen/toggles/stage6lite_full.on", &full_stat) == 0)
-		stage6_lv1_poke(STAGE6_PROBE_SPUID_ADDR, 0ULL);
-
-	for (i = 0; i < (sizeof(patches) / sizeof(patches[0])); i++) {
-		value = ((uint64_t)patches[i].branch << 32) |
-			(patches[i].stock & 0xffffffffULL);
-		stage6_lv1_poke(patches[i].addr, value);
-	}
-	return;
-
-done:
-	if (fd >= 0)
-		cellFsClose(fd);
-}
-
 /*void lv1_poke(uint64_t addr, uint64_t val);
 void lv1_poke(uint64_t addr, uint64_t val)
 {
@@ -1131,6 +984,8 @@ static void package_install(void)
 	}
 }
 
+extern int hen_lv1_run_frameshift(void);
+
 static void check_hen_lv1(void);
 static void check_hen_lv1(void)
 {
@@ -1280,18 +1135,23 @@ static void henplugin_thread(__attribute__((unused)) uint64_t arg)
 		{
 			show_msg((char*)"Running Frameshift Exploit...\nby sagemono");
 			sys_timer_usleep(5000000);
-			call_xai("hen_lv1_run_exploit");
-			sys_timer_usleep(2000000);
+
+			if (hen_lv1_run_frameshift())
+			{
+				sys_timer_usleep(500000);
+				check_hen_lv1();
+			}
+			else
+			{
+				show_msg((char*)"Frameshift failed.\nRetry from HFW Tools or reboot.");
+			}
 		}
 		
-		// Check for Frameshift exploit
+		// Re-check if neither path reported active yet
 		if ((badwdsd_active==0) && (frameshift_active==0))
 		{
 			check_hen_lv1();
 		}
-
-		/* Opt-in Stage6-lite uploader; default probe mode, no flash writes. */
-		install_stage6lite_if_enabled();
 	}
 	
 	if((do_install_hen!=0) || (do_update==1) || hen_restore!=0)
