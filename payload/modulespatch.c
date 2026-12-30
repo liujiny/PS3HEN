@@ -656,7 +656,7 @@ struct SceProgramIdentHeader_s
     uint64_t padding;
 };
 
-/* SELF loader synchronization and recovery support (from 3.8.6/test2). */
+/* SELF loader synchronization and recovery support. */
 
 /* First loader message: event queue at object + 0x80, first element at queue + 0x48. */
 #define LOADER_READY(obj)	(*(volatile uint64_t *)((uint64_t)(obj) + 0x80 + 0x48) != 0)
@@ -749,9 +749,8 @@ LV2_HOOKED_FUNCTION_POSTCALL_2(int, post_lv1_call_99_wrapper, (uint64_t *spu_obj
 
 	//DPRINTF("IS_PTR:%x\n",is_ptr);
 
-	/* SELF-loading disable/delay removed: patches are permanent
-	 * once LV1 poke is injected, so no disable cycle and no
-	 * sleep_done gating delay around SELF authentication. */
+	/* SELF-loading disable/delay removed: patches are permanent once LV1 poke is injected,
+	   so no disable cycle and no sleep_done gating delay around SELF authentication. */
 	return 0;
 }
 
@@ -927,7 +926,6 @@ LV2_PATCHED_FUNCTION(int, modules_patching, (uint64_t *arg1, uint32_t *arg2))
 			buf = NULL;
 			return rt_ret;
 		}
-
 		buf = (uint32_t *)saved_buf;
 	}
 
@@ -1460,20 +1458,6 @@ void load_boot_plugins(void)
 	}
 
 	CellFsStat stat;
-	int frameshift_autoload =
-		(cellFsStat("/dev_hdd0/hen/toggles/frameshift.on", &stat) == 0);
-
-	/* Normal order: HENplugin first.  Only when Frameshift
-	 * autoload is on do boot plugins load first (below). */
-	if (!frameshift_autoload &&
-	    cellFsStat("/dev_hdd0/HENplugin.sprx",&stat)==0)
-	{
-		sys_prx_id_t prx = prx_load_module(vsh_process, 0, 0, "/dev_hdd0/HENplugin.sprx");
-		if(prx)
-		{
-			prx_start_module_with_thread(prx, vsh_process, 0, 0);
-		}
-	}
 
 	// EVILNAT START
 	// KW / Special thanks to KW for providing an awesome source
@@ -1522,12 +1506,11 @@ void load_boot_plugins(void)
 
 	// EVILNAT END
 
-	/* Frameshift autoload only: boot plugins (webMAN) first,
-	 * 5s for wwwdt init, then HENplugin/Frameshift. */
-	if (frameshift_autoload)
+	/* Frameshift now always autoloads in HEN 4.0.0: if boot plugins (e.g. webMAN)
+	 * were loaded, give wwwdt 5s to initialize before starting HENplugin/Frameshift. */
+	if (num_loaded > 0)
 		timer_usleep(5000000);
-	if(frameshift_autoload &&
-	   cellFsStat("/dev_hdd0/HENplugin.sprx",&stat)==0)
+	if(cellFsStat("/dev_hdd0/HENplugin.sprx",&stat)==0)
 	{
 		sys_prx_id_t prx = prx_load_module(vsh_process, 0, 0, "/dev_hdd0/HENplugin.sprx");
 		if(prx)

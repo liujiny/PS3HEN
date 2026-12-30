@@ -1243,10 +1243,9 @@ void debug_uninstall(void);
 int um_if_get_token(uint8_t *token,uint32_t token_size,uint8_t *seed,uint32_t seed_size);
 int read_eeprom_by_offset(uint32_t offset, uint8_t *value, uint64_t auth_id);
 
-/* enable_patches() removed: LV2 patches are permanent, applied
- * once at payload init by apply_kernel_patches() in main.c
- * (Evilnat Cobra style), never disabled/restored.  Both
- * CMD_ENABLE_PATCHES and CMD_DISABLE_PATCHES are no-ops below. */
+/* enable_patches() / disable_patches() removed: LV2 patches are permanent, applied
+   once at payload init by apply_kernel_patches(), never disabled/restored.
+   Both CMD_ENABLE_PATCHES and CMD_DISABLE_PATCHES are no-ops below. */
 
 int process_get_psx_video_mode(void)
 {
